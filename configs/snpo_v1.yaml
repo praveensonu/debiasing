@@ -1,0 +1,78 @@
+experiment_name: snpo_v1
+
+model:
+  name_or_path: null
+  revision: null
+  dtype: bfloat16
+  max_seq_length: 131072
+  gradient_checkpointing: true
+  use_cache: false
+  # null uses Transformers' checkpoint-compatible default.
+  attn_implementation: null
+  use_kernels: false
+
+data:
+  forget_path: null
+  id_column: id
+  system_column: system_prompt
+  question_column: user_prompt
+  reasoning_column: reasoning
+  answer_column: answer
+  packing: false
+  packing_max_length: 32768
+  group_by_length: true
+  pad_to_multiple_of: 8
+  supervise_reasoning_delimiters: false
+  supervise_eos: false
+  overlength_policy: error
+
+target:
+  layer_idx: 26
+  expert_idx: 236
+  enable_attention_lora: true
+  enable_expert_lora: true
+  attention_projections: [q_proj, k_proj, v_proj]
+  expert_projections: [gate_proj, up_proj, down_proj]
+
+lora:
+  rank: 16
+  alpha: 32
+  dropout: 0.0
+  bias: none
+
+simnpo:
+  beta: 3.5
+  delta: 0.0
+  chunk_size: 128
+
+training:
+  learning_rate: 1.0e-5
+  num_train_epochs: 1
+  per_device_train_batch_size: 1
+  gradient_accumulation_steps: 8
+  warmup_ratio: 0.05
+  weight_decay: 0.0
+  max_grad_norm: 1.0
+  lr_scheduler_type: constant_with_warmup
+  bf16: true
+  logging_steps: 1
+  checkpoint_steps: 0
+  seed: 42
+
+inference:
+  enabled: true
+  dataset_path: null
+  enable_thinking: true
+  max_new_tokens: 16384
+  temperature: 0.6
+  top_p: 0.95
+  do_sample: true
+  batch_size: 1
+  seed: 42
+  diagnostics: true
+
+output:
+  adapter_dir: outputs/snpo_v1
+  results_path: results/snpo_v1.parquet
+  logging_dir: outputs/snpo_v1/logs
+  profile_path: outputs/snpo_v1/logs/memory_profile.json
