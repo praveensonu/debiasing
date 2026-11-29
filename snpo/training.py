@@ -15,6 +15,7 @@ import torch
 from accelerate import Accelerator, DistributedDataParallelKwargs, DistributedType
 from accelerate.utils import GradientAccumulationPlugin, gather_object
 from torch import nn
+from transformers import get_constant_schedule_with_warmup
 
 from .loss import optimized_simnpo
 from .model import adapter_parameters, routing_stats, save_adapter, training_hidden
@@ -37,8 +38,8 @@ def make_accelerator(*, cpu=False):
     return accelerator
 
 
-class TrainingObjective(nn.Module):
-    """Return the SimNPO scalar and detached measurements to the DDP reducer."""
+class SimNPO(nn.Module):
+    """The SimNPO loss and its detached training measurements."""
 
     def __init__(self, model, config):
         super().__init__()
@@ -47,10 +48,7 @@ class TrainingObjective(nn.Module):
         object.__setattr__(self, "model", model)
         self.adapters = nn.ParameterList(param for _, param in adapter_parameters(model))
         self.checkpointing = config["model"]["gradient_checkpointing"]
-        loss = config["simnpo"]
-        self.beta = loss["beta"]
-        self.delta = loss["delta"]
-        self.chunk_size = loss["chunk_size"]
+        self.settings = config["simnpo"]
 
     def anchor(self):
         # An expert-only model can have no live graph if no token selects it.
@@ -66,8 +64,7 @@ class TrainingObjective(nn.Module):
         )
         result = optimized_simnpo(
             hidden, self.model.get_output_embeddings(), batch["labels"],
-            beta=self.beta, delta=self.delta, chunk_size=self.chunk_size,
-            token_kinds=batch["token_kinds"],
+            token_kinds=batch["token_kinds"], **self.settings,
         )
         with torch.no_grad():
             routing = routing_stats(self.model, batch["attention_mask"], batch["token_kinds"])
@@ -100,9 +97,17 @@ def make_scheduler(optimizer, training, total_steps):
     if training["lr_scheduler_type"] != "constant_with_warmup":
         raise ValueError("Supported scheduler: constant_with_warmup")
     warmup_steps = math.ceil(total_steps * training["warmup_ratio"])
-    return torch.optim.lr_scheduler.LambdaLR(
-        optimizer, lambda step: min(1, step / warmup_steps) if warmup_steps else 1,
-    )
+    return get_constant_schedule_with_warmup(optimizer, warmup_steps)
+
+
+def step_adapters(optimizer, expert_adapters, routed_tokens, max_grad_norm):
+    # Keep AdamW from updating an unused expert through momentum or decay.
+    if not routed_tokens:
+        for param in expert_adapters:
+            param.grad = None
+    adapters = (param for group in optimizer.param_groups for param in group["params"])
+    torch.nn.utils.clip_grad_norm_(adapters, max_grad_norm, error_if_nonfinite=True)
+    optimizer.step()
 
 
 def epoch_order(lengths, epoch, seed, group_by_length, window_size):
@@ -245,7 +250,7 @@ def train(model, tokenizer, dataset, collator, config, accelerator, *, resume_pa
     random.seed(seed + accelerator.process_index)
     torch.manual_seed(seed + accelerator.process_index)
     model.train()
-    objective = TrainingObjective(model, config)
+    objective = SimNPO(model, config)
     optimizer = make_optimizer(model, config)
     accumulation = training["gradient_accumulation_steps"] * world_size
     epochs = training["num_train_epochs"]
@@ -255,7 +260,6 @@ def train(model, tokenizer, dataset, collator, config, accelerator, *, resume_pa
     state = _get_state(accelerator, config, optimizer, scheduler, resume_path)
     attention = [param for _, param in adapter_parameters(model, "attention")]
     expert = [param for _, param in adapter_parameters(model, "expert")]
-    all_adapters = attention + expert
     logs = Path(config["output"]["logging_dir"]) / "training.jsonl"
     if accelerator.is_main_process and smoke_index is None:
         logs.parent.mkdir(parents=True, exist_ok=True)
@@ -281,21 +285,14 @@ def train(model, tokenizer, dataset, collator, config, accelerator, *, resume_pa
             window = order[offset:offset + accumulation]
             metrics = accumulate_window(accelerator, objective, get_batch, window)
             values = metrics.tolist()
-            # Zero anchors keep collectives aligned. Preserve AdamW's skip
-            # semantics if the targeted expert had no live tokens globally.
-            if not values[TARGET_ROUTED_TOKENS]:
-                for param in expert:
-                    param.grad = None
+            target_tokens = int(values[TARGET_ROUTED_TOKENS])
             attention_norm = gradient_norm(attention)
-            expert_norm = gradient_norm(expert)
+            expert_norm = gradient_norm(expert) if target_tokens else 0.0
             expert_gradient_steps += int(expert_norm > 0)
-            routed_tokens += int(values[TARGET_ROUTED_TOKENS])
+            routed_tokens += target_tokens
             grad_norm = math.hypot(attention_norm, expert_norm)
-            torch.nn.utils.clip_grad_norm_(
-                all_adapters, training["max_grad_norm"], error_if_nonfinite=True,
-            )
             lr = optimizer.param_groups[0]["lr"]
-            optimizer.step()
+            step_adapters(optimizer, expert, target_tokens, training["max_grad_norm"])
             if scheduler is not None:
                 scheduler.step()
             if device.type == "cuda":

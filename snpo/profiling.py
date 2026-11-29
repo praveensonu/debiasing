@@ -9,7 +9,7 @@ import time
 import torch
 
 from .model import adapter_parameters, architecture_report, load_model
-from .training import TARGET_ROUTED_TOKENS, TrainingObjective, make_optimizer
+from .training import TARGET_ROUTED_TOKENS, SimNPO, make_optimizer, step_adapters
 
 
 PROFILE_LENGTHS = (2048, 4096, 8192, 11000, 16384)
@@ -63,7 +63,6 @@ def synthetic_batch(model, length, seed, device):
 
 def _run_case(model, objective, config, length, device, phases):
     optimizer = make_optimizer(model, config)
-    params = [param for _, param in adapter_parameters(model)]
     expert = [param for _, param in adapter_parameters(model, "expert")]
     start = time.perf_counter()
     try:
@@ -73,17 +72,14 @@ def _run_case(model, objective, config, length, device, phases):
         with measure_phase(phases, "backward", device):
             loss.backward()
         with measure_phase(phases, "optimizer_step", device):
-            if not metrics[TARGET_ROUTED_TOKENS].item():
-                for param in expert:
-                    param.grad = None
-            torch.nn.utils.clip_grad_norm_(params, config["training"]["max_grad_norm"], error_if_nonfinite=True)
-            optimizer.step()
+            target_tokens = int(metrics[TARGET_ROUTED_TOKENS].item())
+            step_adapters(optimizer, expert, target_tokens, config["training"]["max_grad_norm"])
         elapsed = time.perf_counter() - start
         return {
             "step_elapsed_seconds": elapsed,
             "tokens_per_second": length / elapsed,
             "loss": loss.detach().item(),
-            "target_expert_routed_tokens": int(metrics[TARGET_ROUTED_TOKENS].item()),
+            "target_expert_routed_tokens": target_tokens,
             "optimizer_parameter_states": len(optimizer.state),
         }
     finally:
@@ -151,7 +147,7 @@ def profile_memory(config, device):
     save()
 
     model.train()
-    objective = TrainingObjective(model, config)
+    objective = SimNPO(model, config)
     initial = {name: value.detach().cpu().clone() for name, value in adapter_parameters(model)}
     good = True
     for case in report["cases"]:

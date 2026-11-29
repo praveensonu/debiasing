@@ -65,7 +65,7 @@ def _exercise_accumulation(rank):
         torch.manual_seed(5)
         model = MiniObjectiveModel()
         config = load_config(DEFAULT_CONFIG, ["simnpo.chunk_size=2", "simnpo.delta=2.1"])
-        objective = training.TrainingObjective(model, config)
+        objective = training.SimNPO(model, config)
         optimizer = training.make_optimizer(model, config)
         scheduler = training.make_scheduler(optimizer, config["training"], total_steps=2)
         with torch.no_grad():

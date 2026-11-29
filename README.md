@@ -1,6 +1,12 @@
 # snpo_v1
 
-Train expert-specific LoRA adapters to reduce the conditional likelihood of selected Qwen3.6-35B-A3B responses and their reasoning traces. The experiment uses a text-only forward through the native multimodal model. It saves adapter weights and metadata, plus a Parquet file containing the generated reasoning and answer alongside the original rows.
+Unlearn selected text responses and reasoning traces in Qwen3.6-35B-A3B. Like OARS SimNPO, the training script loads the model and forget data, trains the selected LoRA parameters, and saves the adapter. The Qwen model loader freezes the vision encoder and all base weights before adding layer- and expert-specific LoRA. [OARS unlearning code](https://github.com/praveensonu/OARS/tree/main/unlearning)
+
+```bash
+MODEL=/path/to/Qwen3.6-35B-A3B
+FORGET=/path/to/forget.parquet
+python scripts/train_snpo.py --model-name-or-path "$MODEL" --forget-path "$FORGET"
+```
 
 ## Setup
 
@@ -22,11 +28,9 @@ Use the original BF16 safetensors checkpoint. A local checkpoint directory avoid
 
 ## Input and preflight
 
-The forget Parquet file must have unique `id` values and the columns `system_prompt`, `user_prompt`, `reasoning`, and `answer`. The system value can be null. Override column names in [configs/snpo_v1.yaml](configs/snpo_v1.yaml) or with repeated `--set section.key=value` arguments. A separate evaluation file needs only the ID and prompt columns.
+The forget Parquet file must have unique `id` values and the columns `system_prompt`, `user_prompt`, `reasoning`, and `answer`. The system value can be null. The dataset renders each row with the native Qwen chat template and identifies the reasoning and answer directly in the last assistant turn. Override column names in [configs/snpo_v1.yaml](configs/snpo_v1.yaml) or with repeated `--set section.key=value` arguments. A separate evaluation file needs only the ID and prompt columns.
 
 ```bash
-MODEL=/path/to/Qwen3.6-35B-A3B
-FORGET=/path/to/forget.parquet
 export CUDA_VISIBLE_DEVICES=0
 
 snpo --mode inspect-config --model-name-or-path "$MODEL"
@@ -70,7 +74,6 @@ The JSON report defaults to `outputs/snpo_v1/logs/memory_profile.json`. It inclu
 A single Accelerator manages device selection, DDP, optimizer and scheduler preparation, and synchronization. The plain launch uses one GPU without a process group. The model loads directly in BF16 and keeps the adapters and optimizer state in FP32, so the Accelerator uses no autocast.
 
 ```bash
-python scripts/train_snpo.py --model-name-or-path "$MODEL" --forget-path "$FORGET"
 python scripts/infer_snpo.py --adapter-path outputs/snpo_v1 --dataset-path "$FORGET"
 python scripts/run_snpo.py --model-name-or-path "$MODEL" --forget-path "$FORGET"
 ```

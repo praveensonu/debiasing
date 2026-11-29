@@ -3,7 +3,7 @@
 import json
 import math
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from importlib.metadata import version
 from pathlib import Path
 
@@ -187,7 +187,7 @@ def inject_lora(model, config):
     if set(expert) - {"gate_proj", "up_proj", "down_proj"}:
         raise ValueError(f"Unsupported routed expert projections: {expert}.")
 
-    model.requires_grad_(False)
+    model.requires_grad_(False)  # Freeze the vision encoder and all base text weights before adding LoRA.
     prefix = f"model.language_model.layers.{layer_idx}"
     attention_weights = {}
     if attention:
@@ -379,30 +379,28 @@ def training_hidden(model, input_ids, attention_mask, checkpointing=True, *, cap
             "linear_attention": create_recurrent_attention_mask(**mask_args),
         }
         rotary = text.rotary_emb(hidden, positions.unsqueeze(0).expand(3, -1, -1))
-        for idx, layer in enumerate(text.layers[:target_layer]):
-            hidden = layer(hidden, attention_mask=masks[text.config.layer_types[idx]], position_ids=positions,
-                           position_embeddings=rotary, cache=None, use_cache=False)
+
+    def run_layer(idx, state):
+        layer = text.layers[idx]
+        args = dict(attention_mask=masks[text.config.layer_types[idx]], position_ids=positions,
+                    position_embeddings=rotary, cache=None, use_cache=False)
+        if checkpointing and torch.is_grad_enabled():
+            return checkpoint(layer, state, use_reentrant=False, **args)
+        return layer(state, **args)
+
+    with torch.no_grad():
+        for idx in range(target_layer):
+            hidden = run_layer(idx, hidden)
 
     def capture(_, _inputs, outputs):
         with torch.no_grad():
             model._snpo_routes = outputs[2].eq(target["expert_idx"]).any(dim=-1).view_as(input_ids)
 
-    hook = text.layers[target_layer].mlp.gate.register_forward_hook(capture) if capture_routing else None
-    try:
-        for idx in range(target_layer, len(text.layers)):
-            layer = text.layers[idx]
-            args = dict(attention_mask=masks[text.config.layer_types[idx]], position_ids=positions,
-                        position_embeddings=rotary, cache=None, use_cache=False)
-            if checkpointing and torch.is_grad_enabled():
-                hidden = checkpoint(layer, hidden, use_reentrant=False, **args)
-            else:
-                hidden = layer(hidden, **args)
-            if hook is not None:
-                hook.remove()
-                hook = None
-    finally:
-        if hook is not None:
-            hook.remove()
+    router = text.layers[target_layer].mlp.gate
+    with router.register_forward_hook(capture) if capture_routing else nullcontext():
+        hidden = run_layer(target_layer, hidden)
+    for idx in range(target_layer + 1, len(text.layers)):
+        hidden = run_layer(idx, hidden)
     return text.norm(hidden)
 
 

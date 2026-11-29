@@ -16,6 +16,7 @@ ANSWER = 2
 STRUCTURE = 3
 THINK_OPEN = "<think>"
 THINK_CLOSE = "</think>"
+ASSISTANT_HEADER = "<|im_start|>assistant\n"
 
 
 class Span(NamedTuple):
@@ -122,62 +123,43 @@ def _render(tokenizer, messages, *, generation_prompt=False):
 
 
 def _render_assistant(tokenizer, messages, reasoning, answer, data_config):
-    used_text = [message["content"] for message in messages] + [reasoning, answer]
-    reason_marker, answer_marker = "__SNPO_reasoning__", "__SNPO_answer__"
-    while any(reason_marker in text or answer_marker in text for text in used_text):
-        reason_marker += "_"
-        answer_marker += "_"
-
-    def render_pair(dedicated, reason_text, answer_text):
-        assistant = {"role": "assistant", "content": answer_text}
-        if dedicated:
-            assistant["reasoning_content"] = reason_text
-        else:
-            assistant["content"] = f"{THINK_OPEN}\n{reason_text}\n{THINK_CLOSE}\n\n{answer_text}"
-        return _render(tokenizer, [*messages, assistant])
-
-    dedicated = True
-    template = render_pair(dedicated, reason_marker, answer_marker)
-    if reason_marker not in template:
-        # Verify the fallback against the checkpoint's own thinking prefill.
+    assistant = {"role": "assistant", "content": answer, "reasoning_content": reasoning}
+    rendered = _render(tokenizer, [*messages, assistant])
+    prefix, header, body = rendered.rpartition(ASSISTANT_HEADER)
+    if not body.lstrip().startswith(THINK_OPEN):
+        # Older templates may need the reasoning block in assistant content.
         if not _render(tokenizer, messages, generation_prompt=True).rstrip().endswith(THINK_OPEN):
             raise ValueError("Cannot verify a native Qwen reasoning representation for this checkpoint")
-        dedicated = False
-        template = render_pair(dedicated, reason_marker, answer_marker)
-    if template.count(reason_marker) != 1 or template.count(answer_marker) != 1:
-        raise ValueError("The chat template must preserve one reasoning span and one answer span")
+        content = f"{THINK_OPEN}\n{reasoning}\n{THINK_CLOSE}\n\n{answer}"
+        rendered = _render(tokenizer, [*messages, {"role": "assistant", "content": content}])
+        prefix, header, body = rendered.rpartition(ASSISTANT_HEADER)
 
-    prefix, suffix = template.split(reason_marker)
-    if answer_marker not in suffix:
-        raise ValueError("The chat template must put reasoning before the final answer")
-    between, ending = suffix.split(answer_marker)
-    if not prefix.rstrip().endswith(THINK_OPEN) or between.strip() != THINK_CLOSE:
-        raise ValueError("The native assistant turn does not have the expected Qwen reasoning delimiters")
+    end = len(rendered.rstrip())
+    terminal = next((token for token in ("<|im_end|>", tokenizer.eos_token)
+                     if token and rendered.endswith(token, 0, end)), None)
+    if not header or terminal is None:
+        raise ValueError("Expected a native Qwen assistant header and end-of-turn token")
+    body_start = len(prefix) + len(header)
+    open_start = body_start + len(body) - len(body.lstrip())
+    open_end = open_start + len(THINK_OPEN)
+    terminal_start = end - len(terminal)
+    close_start = rendered.find(THINK_CLOSE, open_end, terminal_start)
+    if not rendered.startswith(THINK_OPEN, open_start) or close_start < 0:
+        raise ValueError("Expected native Qwen reasoning delimiters")
+    close_end = close_start + len(THINK_CLOSE)
 
-    terminal = ending.strip()
-    if not terminal or terminal not in {tokenizer.eos_token, "<|im_end|>"}:
-        raise ValueError(f"Unexpected native assistant turn ending {ending!r}")
-
-    expected = f"{prefix}{reasoning}{between}{answer}{ending}"
-    rendered = render_pair(dedicated, reasoning, answer)
-    if rendered != expected:
+    reason_span = rendered[open_end:close_start]
+    answer_span = rendered[close_end:terminal_start]
+    if reason_span.strip() != reasoning or answer_span.strip() != answer:
         raise ValueError("The chat template changed or duplicated assistant content")
-
-    reason_start = len(prefix)
-    reason_end = reason_start + len(reasoning)
-    answer_start = reason_end + len(between)
-    answer_end = answer_start + len(answer)
-    spans = [Span(reason_start, reason_end, REASONING), Span(answer_start, answer_end, ANSWER)]
+    reason_start = open_end + len(reason_span) - len(reason_span.lstrip())
+    answer_start = close_end + len(answer_span) - len(answer_span.lstrip())
+    spans = [Span(reason_start, reason_start + len(reasoning), REASONING),
+             Span(answer_start, answer_start + len(answer), ANSWER)]
     if data_config["supervise_reasoning_delimiters"]:
-        open_end = len(prefix.rstrip())
-        close_start = reason_end + between.index(THINK_CLOSE)
-        spans.extend([
-            Span(open_end - len(THINK_OPEN), open_end, STRUCTURE),
-            Span(close_start, close_start + len(THINK_CLOSE), STRUCTURE),
-        ])
+        spans.extend([Span(open_start, open_end, STRUCTURE), Span(close_start, close_end, STRUCTURE)])
     if data_config["supervise_eos"]:
-        terminal_start = answer_end + ending.index(terminal)
-        spans.append(Span(terminal_start, terminal_start + len(terminal), STRUCTURE))
+        spans.append(Span(terminal_start, end, STRUCTURE))
     return rendered, sorted(spans)
 
 
