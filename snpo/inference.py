@@ -304,11 +304,14 @@ def run_inference(model, tokenizer, cfg, accelerator, adapter_path=None, resume=
     collisions = set(OUTPUT_COLUMNS).union(diagnostic_columns).intersection(table.column_names)
     if collisions:
         raise ValueError(f"Inference result columns already exist in the input: {sorted(collisions)}")
-    required = [data[name] for name in ("id_column", "system_column", "question_column")]
+    required = [data[name] for name in ("id_column", "question_column")]
     missing = set(required).difference(table.column_names)
     if missing:
         raise ValueError(f"Missing required inference columns: {sorted(missing)}")
-    frame = table.select(required).to_pandas(ignore_metadata=True)
+    prompt_columns = required.copy()
+    if data["system_column"] in table.column_names:
+        prompt_columns.insert(1, data["system_column"])
+    frame = table.select(prompt_columns).to_pandas(ignore_metadata=True)
     validate_frame(frame, data, training=False)
 
     max_length = cfg["model"]["max_seq_length"]
@@ -332,7 +335,7 @@ def run_inference(model, tokenizer, cfg, accelerator, adapter_path=None, resume=
                 "model_commit": getattr(model.config, "_commit_hash", None),
                 "model_revision": cfg["model"].get("revision"),
                 "max_seq_length": max_length,
-                "prompt_columns": required,
+                "prompt_columns": prompt_columns,
                 "world_size": world_size,
                 "inference": inference,
             }, resume)

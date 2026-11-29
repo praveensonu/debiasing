@@ -86,10 +86,34 @@ def test_native_reasoning_spans_and_parquet_schema(tokenizer, frame, tmp_path):
     assert "<bos>" not in tokens
     assert tokens.count("thought") == 2
     assert sample["labels"][tokens.index("thought")].item() == -100
+    assert sample["labels"][tokens.index("Policy")].item() == -100
     assert (sample["labels"][kinds == 0] == -100).all()
     assert (sample["labels"][1:] != -100).sum().item() == 3
     assert dataset.stats["supervised_reasoning_tokens"] == 3
     assert dataset.stats["supervised_answer_tokens"] == 2
+
+
+@pytest.mark.parametrize("reasoning", [None, "", "   ", "<think> </think>"])
+def test_missing_reasoning_supervises_answer_only(tokenizer, frame, reasoning):
+    # The native Qwen template can render an empty thinking block for an assistant answer.
+    tokenizer.chat_template = TEMPLATE.replace(" and message.reasoning_content is defined", "").replace(
+        "message.reasoning_content", "(message.reasoning_content | default(''))",
+    )
+    frame.loc[1, "reasoning"] = reasoning
+    config = {**CONFIG, "supervise_reasoning_delimiters": True, "supervise_eos": True}
+    dataset = ForgetDataset(frame, tokenizer, config, 64)
+    assert len(dataset) == 2
+    sample = dataset[1]
+    assert token_strings(tokenizer, sample["labels"][sample["labels"] != -100]) == ["response"]
+    assert dataset.stats["supervised_reasoning_tokens"] == 2
+
+
+def test_optional_columns_can_be_omitted(tokenizer, frame):
+    dataset = ForgetDataset(frame.drop(columns=["reasoning", "system_prompt"]), tokenizer, CONFIG, 64)
+    assert len(dataset) == 2
+    assert dataset.stats["supervised_reasoning_tokens"] == 0
+    for sample in dataset:
+        assert token_strings(tokenizer, sample["labels"][sample["labels"] != -100]) == ["response"]
 
 
 def test_fallback_and_optional_structural_labels(tokenizer, frame):
@@ -131,7 +155,7 @@ def test_overlength_errors_or_drops_explicitly(tokenizer, frame):
 
 
 @pytest.mark.parametrize("column,value,pattern", [
-    ("reasoning", "<think> </think>", "after normalization"),
+    ("reasoning", 123, "must contain text"),
     ("answer", None, "missing 'answer'"),
     ("user_prompt", "   ", "empty 'user_prompt'"),
     ("system_prompt", 123, "must contain text"),
@@ -145,7 +169,7 @@ def test_rejects_invalid_samples(tokenizer, frame, column, value, pattern):
 
 
 def test_missing_columns_and_unsafe_packing_fail(tokenizer, frame):
-    with pytest.raises(ValueError, match="Missing required Parquet columns: .*reasoning"):
-        ForgetDataset(frame.drop(columns=["reasoning"]), tokenizer, CONFIG, 64)
+    with pytest.raises(ValueError, match="Missing required Parquet columns: .*answer"):
+        ForgetDataset(frame.drop(columns=["answer"]), tokenizer, CONFIG, 64)
     with pytest.raises(ValueError, match="recurrent states"):
         ForgetDataset(frame, tokenizer, {**CONFIG, "packing": True}, 64)

@@ -51,12 +51,15 @@ def validate_frame(frame, data_config, *, training):
         raise ValueError("Data column mappings must be distinct")
     if not frame.columns.is_unique:
         raise ValueError("Dataset contains duplicate column names")
-    missing = [column for column in columns if column not in frame.columns]
+    optional = {"system", "reasoning"}
+    missing = [column for field, column in zip(fields, columns) if field not in optional and column not in frame]
     if missing:
         raise ValueError(f"Missing required Parquet columns: {missing}; found {list(frame.columns)}")
     if frame.empty:
         raise ValueError("Dataset has no rows")
 
+    present = [(field, column) for field, column in zip(fields, columns) if column in frame]
+    columns = [column for _, column in present]
     seen_ids = set()
     for row_index, row in enumerate(frame[columns].itertuples(index=False, name=None)):
         sample_id = row[0]
@@ -66,8 +69,9 @@ def validate_frame(frame, data_config, *, training):
         if sample_id in seen_ids:
             raise ValueError(f"Row {row_index}: duplicate sample identifier {sample_id!r}")
         seen_ids.add(sample_id)
-        for field, column, value in zip(fields[1:], columns[1:], row[1:]):
-            _text(value, column, row_index, optional=field == "system")
+        for (field, column), value in zip(present[1:], row[1:]):
+            _text(value, column, row_index, optional=field in optional)
+    return columns
 
 
 def prompt_messages(system, question):
@@ -79,7 +83,7 @@ def prompt_messages(system, question):
 
 
 def build_prompt_messages(row, data_config):
-    system = row[data_config["system_column"]]
+    system = row.get(data_config["system_column"])
     if _missing(system) or not system.strip():
         system = None
     return prompt_messages(system, row[data_config["question_column"]])
@@ -100,13 +104,14 @@ def _assistant_content(tokenizer, reasoning, answer):
                 text = text.removeprefix(THINK_OPEN).removesuffix(THINK_CLOSE).strip()
             if text == previous:
                 break
-        if not text:
-            raise ValueError("Assistant reasoning and answer must each contain content after normalization")
+        if not text and not reasoning_field:
+            raise ValueError("Assistant answer must contain content after normalization")
         if any(token in text for token in (*terminal_tokens, THINK_OPEN, THINK_CLOSE, "<|im_start|>")):
             raise ValueError("Embedded chat control token in assistant content")
         return text
 
-    return clean(reasoning, True), clean(answer, False)
+    reasoning = None if _missing(reasoning) else clean(reasoning, True) or None
+    return reasoning, clean(answer, False)
 
 
 def _render(tokenizer, messages, *, generation_prompt=False):
@@ -123,10 +128,12 @@ def _render(tokenizer, messages, *, generation_prompt=False):
 
 
 def _render_assistant(tokenizer, messages, reasoning, answer, data_config):
-    assistant = {"role": "assistant", "content": answer, "reasoning_content": reasoning}
+    assistant = {"role": "assistant", "content": answer}
+    if reasoning is not None:
+        assistant["reasoning_content"] = reasoning
     rendered = _render(tokenizer, [*messages, assistant])
     prefix, header, body = rendered.rpartition(ASSISTANT_HEADER)
-    if not body.lstrip().startswith(THINK_OPEN):
+    if reasoning is not None and not body.lstrip().startswith(THINK_OPEN):
         # Older templates may need the reasoning block in assistant content.
         if not _render(tokenizer, messages, generation_prompt=True).rstrip().endswith(THINK_OPEN):
             raise ValueError("Cannot verify a native Qwen reasoning representation for this checkpoint")
@@ -141,24 +148,32 @@ def _render_assistant(tokenizer, messages, reasoning, answer, data_config):
         raise ValueError("Expected a native Qwen assistant header and end-of-turn token")
     body_start = len(prefix) + len(header)
     open_start = body_start + len(body) - len(body.lstrip())
-    open_end = open_start + len(THINK_OPEN)
     terminal_start = end - len(terminal)
-    close_start = rendered.find(THINK_CLOSE, open_end, terminal_start)
-    if not rendered.startswith(THINK_OPEN, open_start) or close_start < 0:
+    spans = []
+    answer_start = body_start
+    if rendered.startswith(THINK_OPEN, open_start):
+        open_end = open_start + len(THINK_OPEN)
+        close_start = rendered.find(THINK_CLOSE, open_end, terminal_start)
+        if close_start < 0:
+            raise ValueError("Expected native Qwen reasoning delimiters")
+        reason_span = rendered[open_end:close_start]
+        if reason_span.strip() != (reasoning or ""):
+            raise ValueError("The chat template changed or duplicated assistant reasoning")
+        answer_start = close_start + len(THINK_CLOSE)
+        if reasoning is not None:
+            reason_start = open_end + len(reason_span) - len(reason_span.lstrip())
+            spans.append(Span(reason_start, reason_start + len(reasoning), REASONING))
+            if data_config["supervise_reasoning_delimiters"]:
+                spans.extend([Span(open_start, open_end, STRUCTURE), Span(close_start, answer_start, STRUCTURE)])
+    elif reasoning is not None:
         raise ValueError("Expected native Qwen reasoning delimiters")
-    close_end = close_start + len(THINK_CLOSE)
 
-    reason_span = rendered[open_end:close_start]
-    answer_span = rendered[close_end:terminal_start]
-    if reason_span.strip() != reasoning or answer_span.strip() != answer:
-        raise ValueError("The chat template changed or duplicated assistant content")
-    reason_start = open_end + len(reason_span) - len(reason_span.lstrip())
-    answer_start = close_end + len(answer_span) - len(answer_span.lstrip())
-    spans = [Span(reason_start, reason_start + len(reasoning), REASONING),
-             Span(answer_start, answer_start + len(answer), ANSWER)]
-    if data_config["supervise_reasoning_delimiters"]:
-        spans.extend([Span(open_start, open_end, STRUCTURE), Span(close_start, close_end, STRUCTURE)])
-    if data_config["supervise_eos"]:
+    answer_span = rendered[answer_start:terminal_start]
+    if answer_span.strip() != answer:
+        raise ValueError("The chat template changed or duplicated the assistant answer")
+    answer_start += len(answer_span) - len(answer_span.lstrip())
+    spans.append(Span(answer_start, answer_start + len(answer), ANSWER))
+    if reasoning is not None and data_config["supervise_eos"]:
         spans.append(Span(terminal_start, end, STRUCTURE))
     return rendered, sorted(spans)
 
@@ -180,7 +195,7 @@ def _token_kind(rendered, start, end, spans):
 
 def encode_sample(row, row_index, tokenizer, data_config):
     reasoning, answer = _assistant_content(
-        tokenizer, row[data_config["reasoning_column"]], row[data_config["answer_column"]],
+        tokenizer, row.get(data_config["reasoning_column"]), row[data_config["answer_column"]],
     )
     rendered, spans = _render_assistant(
         tokenizer, build_prompt_messages(row, data_config), reasoning, answer, data_config,
@@ -195,8 +210,10 @@ def encode_sample(row, row_index, tokenizer, data_config):
     kinds = torch.tensor([
         _token_kind(rendered, start, end, spans) if start < end else 0 for start, end in offsets
     ], dtype=torch.uint8)
-    if ids.numel() < 2 or not all(bool((kinds[1:] == kind).any()) for kind in (REASONING, ANSWER)):
-        raise ValueError("Reasoning and answer must each contain supervised next-token labels")
+    if not (kinds[1:] == ANSWER).any():
+        raise ValueError("Answer must contain supervised next-token labels")
+    if reasoning is not None and not (kinds[1:] == REASONING).any():
+        raise ValueError("Reasoning must contain supervised next-token labels when present")
     labels = ids.masked_fill(kinds == 0, IGNORE_INDEX)
     sample_id = row[data_config["id_column"]]
     return {
@@ -223,14 +240,13 @@ class ForgetDataset(Dataset):
             raise ValueError("Overlength policy must be 'error' or 'drop'")
         if max_seq_length < 2:
             raise ValueError("Maximum sequence length must be at least two tokens")
-        validate_frame(frame, data_config, training=True)
+        columns = validate_frame(frame, data_config, training=True)
         self.frame = frame
         self.samples = []
         self.lengths = []
         all_lengths = []
         overlength = []
         reason_count = answer_count = 0
-        columns = [data_config[f"{field}_column"] for field in ("id", "system", "question", "reasoning", "answer")]
         for row_index, values in enumerate(frame[columns].itertuples(index=False, name=None)):
             row = dict(zip(columns, values))
             try:

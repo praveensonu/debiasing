@@ -145,6 +145,15 @@ def test_inference_parquet_resume_preserves_order_schema_and_adapter(tmp_path, m
         run_inference(model, tokenizer, cfg, PartialState(cpu=True), resume=True)
 
 
+def test_inference_works_without_a_system_prompt_column(tmp_path, monkeypatch):
+    model, tokenizer, cfg, table, output = make_inference_case(tmp_path, monkeypatch)
+    pq.write_table(table.select(['record', 'question']), cfg['data']['forget_path'])
+    run_inference(model, tokenizer, cfg, PartialState(cpu=True))
+    saved = pq.read_table(output)
+    assert saved['record'].to_pylist() == [5, 2, 7]
+    assert saved['answer_snpo'].to_pylist() == ['adapter-2'] * 3
+
+
 def test_inference_adjusts_individual_budgets_and_records_context_failures(tmp_path, monkeypatch):
     model, tokenizer, cfg, _, output = make_inference_case(tmp_path, monkeypatch)
     cfg['model']['max_seq_length'] = 43

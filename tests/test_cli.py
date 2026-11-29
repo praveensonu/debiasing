@@ -64,6 +64,7 @@ def cli_experiment(tmp_path, frame):
     base.save_pretrained(model)
     tokenizer.save_pretrained(model)
     corpus = tmp_path / "forget.parquet"
+    frame.loc[1, "reasoning"] = None
     frame.to_parquet(corpus)
     output = tmp_path / "adapter"
     results = tmp_path / "results.parquet"
@@ -95,6 +96,7 @@ def test_separate_training_and_inference_with_saved_metrics(cli_experiment, tmp_
     assert not results.exists()
     records = [json.loads(line) for line in log.read_text().splitlines()]
     assert [record["step"] for record in records] == [1, 2]
+    assert sum(record["reasoning_token_nll"] is None for record in records) == 1
     for record in records:
         for metric in ("simnpo_loss", "gradient_norm", "attention_lora_gradient_norm", "expert_lora_gradient_norm"):
             assert math.isfinite(record[metric]) and record[metric] >= 0

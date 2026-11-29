@@ -23,7 +23,7 @@ On a login node without GPU visibility, replace `auto` with the CUDA backend sup
 
 ## 3. Run unlearning
 
-Use an original BF16 safetensors checkpoint and a forget Parquet file with unique `id` values and the columns `system_prompt`, `user_prompt`, `reasoning`, and `answer`. The system value can be null. Override columns and other settings in [configs/snpo_v1.yaml](configs/snpo_v1.yaml) or with repeated `--set section.key=value` arguments.
+Use an original BF16 safetensors checkpoint and a forget Parquet file with unique `id` values and nonempty `user_prompt` and `answer` columns. The `system_prompt` and `reasoning` columns are optional, and individual rows can leave either blank or null. System prompts are context and are always masked from the loss. Rows without reasoning train on answer tokens alone. Override columns and other settings in [configs/snpo_v1.yaml](configs/snpo_v1.yaml) or with repeated `--set section.key=value` arguments.
 
 ```bash
 MODEL=/path/to/Qwen3.6-35B-A3B
@@ -50,7 +50,7 @@ To enable resumable checkpoints, set `training.checkpoint_steps` to a positive i
 
 ## 4. Run inference
 
-After unlearning finishes, launch inference with the saved adapter. Use the forget file or point `--dataset-path` at a separate evaluation Parquet file with the ID and prompt columns.
+After unlearning finishes, launch inference with the saved adapter. Use the forget file or point `--dataset-path` at a separate evaluation Parquet file with `id` and `user_prompt`. Include `system_prompt` for rows that need one.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 python scripts/infer_snpo.py \
