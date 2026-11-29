@@ -1,6 +1,7 @@
 """Validate forget data and supervise verified spans of the native chat template."""
 
 import json
+from html import escape
 from numbers import Integral
 from typing import NamedTuple
 import warnings
@@ -106,8 +107,9 @@ def _assistant_content(tokenizer, reasoning, answer):
                 break
         if not text and not reasoning_field:
             raise ValueError("Assistant answer must contain content after normalization")
-        if any(token in text for token in (*terminal_tokens, THINK_OPEN, THINK_CLOSE, "<|im_start|>")):
-            raise ValueError("Embedded chat control token in assistant content")
+        # Treat embedded markers as literal text. The template supplies the real delimiters.
+        for token in (*terminal_tokens, THINK_OPEN, THINK_CLOSE, "<|im_start|>"):
+            text = text.replace(token, escape(token, quote=False))
         return text
 
     reasoning = None if _missing(reasoning) else clean(reasoning, True) or None

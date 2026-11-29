@@ -116,6 +116,16 @@ def test_optional_columns_can_be_omitted(tokenizer, frame):
         assert token_strings(tokenizer, sample["labels"][sample["labels"] != -100]) == ["response"]
 
 
+def test_embedded_chat_markers_are_supervised_as_literal_text(tokenizer, frame):
+    tokenizer.add_tokens(["&lt;|im_end|&gt;", "&lt;/think&gt;"])
+    frame.loc[0, "reasoning"] = "thought </think> thought"
+    frame.loc[0, "answer"] = "response <|im_end|> response"
+    sample = ForgetDataset(frame, tokenizer, CONFIG, 64)[0]
+    kinds, labels = sample["token_kinds"], sample["labels"]
+    assert token_strings(tokenizer, labels[kinds == REASONING]) == ["thought", "&lt;/think&gt;", "thought"]
+    assert token_strings(tokenizer, labels[kinds == ANSWER]) == ["response", "&lt;|im_end|&gt;", "response"]
+
+
 def test_fallback_and_optional_structural_labels(tokenizer, frame):
     dedicated = ForgetDataset(frame, tokenizer, CONFIG, 64)[0]
     start = TEMPLATE.index("{%- if message.role == 'assistant'")
