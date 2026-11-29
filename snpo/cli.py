@@ -21,7 +21,7 @@ from .training import make_accelerator, train
 
 
 MODES = (
-    "train", "infer", "pipeline", "dry-run", "inspect-config", "inspect-model", "inspect-dataset",
+    "train", "infer", "dry-run", "inspect-config", "inspect-model", "inspect-dataset",
     "smoke", "profile", "verify-loss",
 )
 
@@ -131,8 +131,8 @@ def _run(args, config, accelerator):
         verify_preprocessing(dataset, tokenizer)
         return 0
 
-    adapter_path = args.adapter_path or Path(config["output"]["adapter_dir"])
     if mode == "infer":
+        adapter_path = args.adapter_path or Path(config["output"]["adapter_dir"])
         model, tokenizer = load_adapter(config, adapter_path, device)
         run_inference(model, tokenizer, config, accelerator, adapter_path, args.resume_inference)
         return 0
@@ -187,17 +187,17 @@ def _run(args, config, accelerator):
             torch.testing.assert_close(after, before, rtol=2e-3, atol=2e-3)
             _print_json({"adapter_reload_max_abs_logit_difference": (after - before).abs().max().item()})
         accelerator.wait_for_everyone()
-    if mode == "pipeline" and config["inference"]["enabled"]:
-        run_inference(model, tokenizer, config, accelerator, saved, args.resume_inference)
     return 0
 
 
-def main(argv=None, *, default_mode="pipeline"):
+def main(argv=None, *, default_mode="train"):
     args = _arguments(default_mode, argv)
-    if args.resume_training and args.mode not in {"train", "pipeline"}:
-        raise ValueError("--resume-training applies to train or pipeline mode")
-    if args.verify_reload and args.mode not in {"train", "pipeline"}:
-        raise ValueError("--verify-reload applies to train or pipeline mode")
+    if args.resume_training and args.mode != "train":
+        raise ValueError("--resume-training applies to train mode")
+    if args.verify_reload and args.mode != "train":
+        raise ValueError("--verify-reload applies to train mode")
+    if args.resume_inference and args.mode != "infer":
+        raise ValueError("--resume-inference applies to infer mode")
     config = _config(args)
     if args.mode == "inspect-config":
         _print_json(inspect_model_config(config))
@@ -209,7 +209,7 @@ def main(argv=None, *, default_mode="pipeline"):
         cpu = True
     accelerator = make_accelerator(cpu=cpu)
     try:
-        if accelerator.num_processes > 1 and args.mode not in {"train", "infer", "pipeline"}:
+        if accelerator.num_processes > 1 and args.mode not in {"train", "infer"}:
             raise ValueError(f"Run {args.mode} with one process")
         if not cpu and (accelerator.device.type != "cuda" or not torch.cuda.is_bf16_supported(including_emulation=False)):
             raise RuntimeError("Accelerate must select a CUDA device with native BF16 support")

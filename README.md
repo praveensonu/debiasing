@@ -1,46 +1,75 @@
 # snpo_v1
 
-Unlearn selected text responses and reasoning traces in Qwen3.6-35B-A3B. Like OARS SimNPO, the training script loads the model and forget data, trains the selected LoRA parameters, and saves the adapter. The Qwen model loader freezes the vision encoder and all base weights before adding layer- and expert-specific LoRA. [OARS unlearning code](https://github.com/praveensonu/OARS/tree/main/unlearning)
+Unlearn selected text responses and reasoning traces in Qwen3.6-35B-A3B. Unlearning saves a LoRA adapter. A separate inference command loads that adapter and writes Parquet results.
+
+## 1. Set up the environment with uv
+
+From the repository root, create and activate a Python environment. [Install uv](https://docs.astral.sh/uv/getting-started/installation/)
+
+```bash
+uv venv --python 3.12
+source .venv/bin/activate
+```
+
+## 2. Install requirements
+
+On the GPU host, install the project dependencies declared in `pyproject.toml`. The `auto` backend selects a PyTorch build based on the host.
+
+```bash
+uv pip install --torch-backend=auto -e .
+```
+
+On a login node without GPU visibility, replace `auto` with the CUDA backend supported by your deployment driver, such as `cu128`. For CPU development, install the test extra with `uv pip install --torch-backend=cpu -e '.[test]'`.
+
+## 3. Run unlearning
+
+Use an original BF16 safetensors checkpoint and a forget Parquet file with unique `id` values and the columns `system_prompt`, `user_prompt`, `reasoning`, and `answer`. The system value can be null. Override columns and other settings in [configs/snpo_v1.yaml](configs/snpo_v1.yaml) or with repeated `--set section.key=value` arguments.
 
 ```bash
 MODEL=/path/to/Qwen3.6-35B-A3B
 FORGET=/path/to/forget.parquet
-python scripts/train_snpo.py --model-name-or-path "$MODEL" --forget-path "$FORGET"
+
+CUDA_VISIBLE_DEVICES=0 python scripts/train_snpo.py \
+  --model-name-or-path "$MODEL" --forget-path "$FORGET"
 ```
 
-## Setup
-
-Use Python 3.11 or newer and a CUDA-enabled PyTorch build compatible with your GPU and driver. Install that PyTorch build first, then install the project.
+For multi-GPU unlearning, use Accelerate DDP. Set `CUDA_VISIBLE_DEVICES` to the allocated GPUs and match `--num_processes` to their count. Each GPU holds one full BF16 replica and its working activations.
 
 ```bash
-python -m pip install -e '.[test]'
+CUDA_VISIBLE_DEVICES=0,1,2,3,4 accelerate launch --multi_gpu --num_processes 5 \
+  scripts/train_snpo.py --model-name-or-path "$MODEL" --forget-path "$FORGET"
+```
+
+The adapter is saved to `outputs/snpo_v1`. The main process writes `outputs/snpo_v1/logs/training.jsonl`. Each record includes `simnpo_loss`, the pre-clipping `gradient_norm`, `attention_lora_gradient_norm`, `expert_lora_gradient_norm`, forget NLL, learning rate, routing metrics, throughput, and peak allocated GPU memory. Metrics are saved every optimizer step by default. Set `training.logging_steps` for a different interval. The first and final steps are always logged. Set `output.logging_dir` to keep separate logs for fresh runs. Resumed training appends to its log.
+
+```bash
+tail -f outputs/snpo_v1/logs/training.jsonl
+```
+
+To enable resumable checkpoints, set `training.checkpoint_steps` to a positive interval. Resume with `--resume-training outputs/snpo_v1/checkpoints/step-00000001` and the same input, training configuration, and GPU count. When replaying an older checkpoint, use a fresh output directory to preserve later checkpoints.
+
+## 4. Run inference
+
+After unlearning finishes, launch inference with the saved adapter. Use the forget file or point `--dataset-path` at a separate evaluation Parquet file with the ID and prompt columns.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python scripts/infer_snpo.py \
+  --adapter-path outputs/snpo_v1 --dataset-path "$FORGET"
+```
+
+Results default to `results/snpo_v1.parquet` and include `reasoning_snpo` and `answer_snpo`. To use multiple GPUs, launch `scripts/infer_snpo.py` with the same Accelerate DDP prefix used for training. Resume with `--resume-inference` using the same input, adapter, generation settings, and rank count. Inference checkpoints live beside the output file under `<results-path>.checkpoints`.
+
+## Optional checks
+
+```bash
+snpo --mode inspect-config --model-name-or-path "$MODEL"
+snpo --mode inspect-dataset --model-name-or-path "$MODEL" --forget-path "$FORGET" --device cpu
+CUDA_VISIBLE_DEVICES=0 snpo --mode dry-run --model-name-or-path "$MODEL" --forget-path "$FORGET"
+CUDA_VISIBLE_DEVICES=0 snpo --mode verify-loss --model-name-or-path "$MODEL"
 OMP_NUM_THREADS=1 python -m pytest -q
 ```
 
-The default tests use CPU tensors, synthetic Parquet files, and miniature Qwen models. On the GPU server, run the opt-in integration tests with locally generated miniature weights. The two-GPU test requires NCCL and two visible BF16 GPUs. Each test skips if its required hardware is unavailable.
-
-```bash
-CUDA_VISIBLE_DEVICES=0,1 OMP_NUM_THREADS=1 \
-  python -m pytest -m gpu --run-gpu-integration -q -rs
-```
-
-Use the original BF16 safetensors checkpoint. A local checkpoint directory avoids Hub access at run time. Approximately 35 billion BF16 weights alone occupy about 65 GiB. Actual peak use depends on the GPU, CUDA backend, sample length, and supervised-token fraction. Measure it on the intended 80–96 GB device before training. PyTorch fallbacks for the hybrid attention layers can be slow at long sequence lengths.
-
-## Input and preflight
-
-The forget Parquet file must have unique `id` values and the columns `system_prompt`, `user_prompt`, `reasoning`, and `answer`. The system value can be null. The dataset renders each row with the native Qwen chat template and identifies the reasoning and answer directly in the last assistant turn. Override column names in [configs/snpo_v1.yaml](configs/snpo_v1.yaml) or with repeated `--set section.key=value` arguments. A separate evaluation file needs only the ID and prompt columns.
-
-```bash
-export CUDA_VISIBLE_DEVICES=0
-
-snpo --mode inspect-config --model-name-or-path "$MODEL"
-snpo --mode inspect-dataset --model-name-or-path "$MODEL" --forget-path "$FORGET" --device cpu
-snpo --mode dry-run --model-name-or-path "$MODEL" --forget-path "$FORGET"
-snpo --mode smoke --model-name-or-path "$MODEL" --forget-path "$FORGET"
-snpo --mode verify-loss --model-name-or-path "$MODEL"
-```
-
-`inspect-config` can point to a directory containing only the official `config.json`, or to the model ID if the Hub is accessible. It builds the module layout on the PyTorch `meta` device and reports shapes without loading checkpoint shards, tokenizers, or allocating CUDA memory. `inspect-model` inspects the loaded checkpoint. Dataset inspection displays sample text and supervised spans. Dry-run mode validates the architecture and dataset without training. Smoke mode executes a full optimizer step on the shortest complete sample that fits `--smoke-max-length` (default 512). Use a short valid smoke dataset if none fits. Overlength examples fail by default. Set `data.overlength_policy=drop` to explicitly drop them from training. The context limit is an upper bound, and batches pad to their current length, optionally rounded up to a multiple.
+`inspect-config` works with a standalone `config.json`. `--mode smoke` uses one short complete sample for a single optimizer step. Add `--verify-reload` to the training command to compare adapter logits after reload. With the test extra installed on a GPU host, use `python -m pytest -m gpu --run-gpu-integration -q -rs` to run the opt-in miniature model tests.
 
 ## Architecture and loss
 
@@ -69,30 +98,8 @@ This profiles exactly 2,048, 4,096, 8,192, 11,000, and 16,384 tokens. Each case 
 
 The JSON report defaults to `outputs/snpo_v1/logs/memory_profile.json`. It includes model-loading usage, allocator peaks for forward, backward and optimizer step, overall per-case allocated and reserved peaks, phase and step durations, and input tokens per second. Byte counts are absolute PyTorch allocator measurements. Timing synchronizes CUDA at phase boundaries. The report includes the CUDA device's initial free and total memory. An out-of-memory case records the failing phase and exits nonzero after attempting the remaining exact lengths. If model loading runs out of memory, all cases are marked unrun. The profiler never changes precision or shortens a case.
 
-## Training and inference
-
-A single Accelerator manages device selection, DDP, optimizer and scheduler preparation, and synchronization. The plain launch uses one GPU without a process group. The model loads directly in BF16 and keeps the adapters and optimizer state in FP32, so the Accelerator uses no autocast.
-
-```bash
-python scripts/infer_snpo.py --adapter-path outputs/snpo_v1 --dataset-path "$FORGET"
-python scripts/run_snpo.py --model-name-or-path "$MODEL" --forget-path "$FORGET"
-```
-
-For five GPUs, use Accelerate DDP with one full BF16 replica per GPU. DDP synchronizes only the trainable adapters. Each GPU must fit the full model and its working activations.
-
-```bash
-CUDA_VISIBLE_DEVICES=0,1,2,3,4 accelerate launch --multi_gpu --num_processes 5 scripts/run_snpo.py \
-  --model-name-or-path "$MODEL" --forget-path "$FORGET"
-```
-
-Set `CUDA_VISIBLE_DEVICES` to the allocated device IDs and match `--num_processes` to the replica count. Local ranks map to devices in that order. Watch the free memory on each GPU when selecting replicas. Override `output.adapter_dir`, `output.logging_dir`, `output.results_path`, and `output.profile_path` to select deployment paths. Use `--set model.revision=<commit>` when loading from the Hub to pin the checkpoint.
-
-Set accumulation through `training.gradient_accumulation_steps`. SimNPO normalizes each step over its real samples, including when ranks have unequal numbers of inputs in the last step. Metrics go to `outputs/snpo_v1/logs/training.jsonl`. Add `--verify-reload` to compare logits after loading the saved adapter into a fresh base. To enable checkpointed training, set `training.checkpoint_steps` to a positive interval, then resume with `--resume-training outputs/snpo_v1/checkpoints/step-00000001` and the same training configuration, input file, and GPU count. When replaying from an older checkpoint, use a fresh output directory to preserve later checkpoints.
-
-Inference uses the prompt columns, native thinking template, and trained adapter. It generates within each row's remaining context budget and appends `reasoning_snpo` and `answer_snpo`, plus optional diagnostics. The default output is `results/snpo_v1.parquet`. Resume with `--resume-inference` using the same input, adapter, generation options, and rank count. Per-rank checkpoints live beside the result file under `<results-path>.checkpoints`.
-
 ## Validation status
 
-CPU tests cover the optimized loss and targeted adapter gradients, label masking, expert isolation, serialization, reasoning extraction, two-rank Accelerate DDP sample weighting with Gloo, and the miniature CLI pipeline. Config-only inspection passed with the supplied Qwen3.6 `config.json`. With a synthetic tokenizer, the supplied chat template preserved `reasoning_content` and produced the expected supervised spans, structural delimiters, and thinking-mode prefills. The supplied generation config loaded EOS token IDs `248046` and `248044` and pad token ID `248044`. The shipped tokenizer's token offsets and the weight shards remain to be checked with a deployment copy. [Official chat template](https://huggingface.co/Qwen/Qwen3.6-35B-A3B/blob/main/chat_template.jinja) · [Official generation configuration](https://huggingface.co/Qwen/Qwen3.6-35B-A3B/blob/main/generation_config.json)
+CPU tests cover the optimized loss and targeted adapter gradients, label masking, expert isolation, serialization, reasoning extraction, two-rank Accelerate DDP sample weighting with Gloo, and separate miniature train and inference runs. Config-only inspection passed with the supplied Qwen3.6 `config.json`. With a synthetic tokenizer, the supplied chat template preserved `reasoning_content` and produced the expected supervised spans, structural delimiters, and thinking-mode prefills. The supplied generation config loaded EOS token IDs `248046` and `248044` and pad token ID `248044`. The shipped tokenizer's token offsets and the weight shards remain to be checked with a deployment copy. [Official chat template](https://huggingface.co/Qwen/Qwen3.6-35B-A3B/blob/main/chat_template.jinja) · [Official generation configuration](https://huggingface.co/Qwen/Qwen3.6-35B-A3B/blob/main/generation_config.json)
 
 Single-GPU BF16 execution, NCCL execution, full-checkpoint training and generation, and the memory and throughput figures for the five profile lengths remain pending GPU-server validation. The 80–96 GB target is a profiling goal.

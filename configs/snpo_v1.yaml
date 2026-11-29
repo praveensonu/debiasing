@@ -60,6 +60,7 @@ training:
   seed: 42
 
 inference:
+  # Retained for compatibility with saved inference checkpoints.
   enabled: true
   dataset_path: null
   enable_thinking: true

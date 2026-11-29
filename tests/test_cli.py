@@ -1,4 +1,5 @@
 import json
+import math
 from pathlib import Path
 
 import pytest
@@ -79,18 +80,30 @@ def cli_experiment(tmp_path, frame):
     return args, output, results
 
 
-def test_single_process_smoke_and_pipeline_reload_resume(cli_experiment, tmp_path, capsys):
+def test_separate_training_and_inference_with_saved_metrics(cli_experiment, tmp_path, capsys):
     args, output, results = cli_experiment
+    args = [*args, "--set", "training.logging_steps=10"]
+    log = tmp_path / "logs" / "training.jsonl"
     assert main([*args, "--mode", "dry-run"]) == 0
     assert main([*args, "--mode", "smoke"]) == 0
     assert not dist.is_initialized()
     assert not output.exists()
+    assert not log.exists()
 
-    assert main([*args, "--mode", "pipeline", "--verify-reload"]) == 0
-    assert results.exists()
+    assert main([*args, "--verify-reload"]) == 0
+    assert (output / "adapter.safetensors").is_file()
+    assert not results.exists()
+    records = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [record["step"] for record in records] == [1, 2]
+    for record in records:
+        for metric in ("simnpo_loss", "gradient_norm", "attention_lora_gradient_norm", "expert_lora_gradient_norm"):
+            assert math.isfinite(record[metric]) and record[metric] >= 0
     assert "adapter_reload_max_abs_logit_difference" in capsys.readouterr().out
     assert main([*args, "--mode", "verify-loss", "--adapter-path", str(output)]) == 0
+    assert main([*args, "--mode", "infer"]) == 0
+    assert results.exists()
     assert main([*args, "--mode", "infer", "--resume-inference"]) == 0
+    assert records == [json.loads(line) for line in log.read_text().splitlines()]
 
     resumed = tmp_path / "resumed"
     checkpoint = output / "checkpoints" / "step-00000001"

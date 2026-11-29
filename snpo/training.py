@@ -263,6 +263,8 @@ def train(model, tokenizer, dataset, collator, config, accelerator, *, resume_pa
     logs = Path(config["output"]["logging_dir"]) / "training.jsonl"
     if accelerator.is_main_process and smoke_index is None:
         logs.parent.mkdir(parents=True, exist_ok=True)
+        if resume_path is None:
+            logs.write_text("", encoding="utf-8")
 
     expert_gradient_steps = 0
     routed_tokens = 0
@@ -310,12 +312,13 @@ def train(model, tokenizer, dataset, collator, config, accelerator, *, resume_pa
                 learning_rate=lr, grad_norm=grad_norm, attention_norm=attention_norm, expert_norm=expert_norm,
                 expert_gradient_steps=expert_gradient_steps, elapsed=elapsed, peak_memory=peak,
             )
-            if accelerator.is_main_process and (state["step"] % training["logging_steps"] == 0 or smoke_index is not None):
+            step = state["step"]
+            should_log = step in (1, total_steps) or step % training["logging_steps"] == 0
+            if accelerator.is_main_process and (should_log or smoke_index is not None):
                 line = json.dumps(metrics, allow_nan=False)
                 print(line, flush=True)
                 if smoke_index is None:
-                    with logs.open("a" if resume_path or state["step"] > training["logging_steps"] else "w",
-                                   encoding="utf-8") as stream:
+                    with logs.open("a", encoding="utf-8") as stream:
                         stream.write(line + "\n")
             if smoke_index is not None:
                 return metrics
