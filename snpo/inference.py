@@ -14,7 +14,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
-import torch.distributed as dist
+from accelerate.utils import broadcast_object_list, gather_object
 
 from .data import build_prompt_messages, validate_frame
 
@@ -156,19 +156,19 @@ def _exclusive_results(directory: Path):
         yield
 
 
-def _on_rank_zero(action, rank, world_size):
-    if world_size == 1:
+def _on_rank_zero(action, accelerator):
+    if accelerator.num_processes == 1:
         action()
         return
     result = [None]
     error = None
-    if rank == 0:
+    if accelerator.is_main_process:
         try:
             action()
         except Exception as caught:
             error = caught
             result[0] = str(caught)
-    dist.broadcast_object_list(result, src=0)
+    broadcast_object_list(result)
     if error is not None:
         raise error
     if result[0] is not None:
@@ -287,13 +287,9 @@ def _merge(table, output: Path, directory: Path, world_size: int, diagnostic_col
 
 
 @torch.inference_mode()
-def run_inference(model, tokenizer, cfg, device, rank=0, world_size=1, adapter_path=None, resume=False):
+def run_inference(model, tokenizer, cfg, accelerator, adapter_path=None, resume=False):
     """Generate independently on each replica and write ordered Parquet on rank 0."""
-    if world_size > 1 and (not dist.is_initialized() or (rank, world_size) != (dist.get_rank(), dist.get_world_size())):
-        raise ValueError("Multi-GPU inference requires a matching initialized process group")
-    if world_size == 1 and rank != 0:
-        raise ValueError("Single-GPU inference requires rank 0")
-    device = torch.device(device)
+    device, rank, world_size = accelerator.device, accelerator.process_index, accelerator.num_processes
     data = cfg["data"]
     inference = cfg["inference"]
     source_value = inference.get("dataset_path") or data.get("forget_path")
@@ -322,11 +318,8 @@ def run_inference(model, tokenizer, cfg, device, rank=0, world_size=1, adapter_p
         raise ValueError("Inference batch_size and max_new_tokens must be positive integers")
     directory = output.with_suffix(output.suffix + ".checkpoints")
     adapter_hash = _active_adapter_hash(model, adapter_path)
-    if world_size > 1:
-        hashes = [None] * world_size
-        dist.all_gather_object(hashes, adapter_hash)
-        if len(set(hashes)) != 1:
-            raise RuntimeError("Inference ranks have different active adapters")
+    if len(set(gather_object([adapter_hash]))) != 1:
+        raise RuntimeError("Inference ranks have different active adapters")
 
     with ExitStack() as stack:
         def initialize():
@@ -344,12 +337,11 @@ def run_inference(model, tokenizer, cfg, device, rank=0, world_size=1, adapter_p
                 "inference": inference,
             }, resume)
 
-        _on_rank_zero(initialize, rank, world_size)
+        _on_rank_zero(initialize, accelerator)
         _infer_rows(model, tokenizer, frame, data, inference, max_length, device,
                     directory, rank, world_size, diagnostic_columns)
-        if world_size > 1:
-            dist.barrier()
-        _on_rank_zero(lambda: _merge(table, output, directory, world_size, diagnostic_columns), rank, world_size)
+        accelerator.wait_for_everyone()
+        _on_rank_zero(lambda: _merge(table, output, directory, world_size, diagnostic_columns), accelerator)
 
 
 def _infer_rows(model, tokenizer, frame, data, inference, max_length, device, directory, rank, world_size, diagnostic_columns):

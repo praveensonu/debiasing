@@ -9,6 +9,7 @@ import pyarrow.parquet as pq
 import pytest
 import torch
 import torch.distributed as dist
+from accelerate.state import AcceleratorState
 
 from snpo.cli import main
 from snpo import profiling
@@ -18,6 +19,13 @@ from test_data import frame  # noqa: F401
 
 
 pytestmark = pytest.mark.gpu
+
+
+@pytest.fixture(autouse=True)
+def reset_accelerate_state():
+    AcceleratorState._reset_state(reset_partial_state=True)
+    yield
+    AcceleratorState._reset_state(reset_partial_state=True)
 
 
 def _require_bf16_gpus(count):
@@ -45,7 +53,7 @@ def test_two_gpu_nccl_pipeline(cli_experiment):
         pytest.skip("requires a PyTorch build with NCCL")
     args, adapter, results = cli_experiment
     command = [
-        sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node=2",
+        sys.executable, "-m", "accelerate.commands.launch", "--multi_gpu", "--num_processes", "2",
         "--module", "snpo.cli", *args, "--device", "cuda", "--mode", "pipeline",
     ]
     run = subprocess.run(

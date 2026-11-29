@@ -21,7 +21,7 @@ def test_inspect_config_reports_exact_targets_without_weights_or_device(tmp_path
         pytest.fail("Config-only inspection must not load checkpoint weights or initialize a device")
 
     monkeypatch.setattr(Qwen3_5MoeForConditionalGeneration, "from_pretrained", unexpected)
-    monkeypatch.setattr("snpo.cli._initialize_device", unexpected)
+    monkeypatch.setattr("snpo.cli.make_accelerator", unexpected)
     assert main([
         "--mode", "inspect-config", "--model-name-or-path", str(tmp_path),
         "--set", "model.max_seq_length=32768",

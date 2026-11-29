@@ -3,12 +3,10 @@
 import argparse
 import gc
 import json
-import os
 from pathlib import Path
 import random
 
 import torch
-import torch.distributed as dist
 
 from .config import DEFAULT_CONFIG, load_config
 from .data import load_dataset, make_collator, verify_preprocessing
@@ -19,7 +17,7 @@ from .model import (
     verify_initial_equivalence,
 )
 from .profiling import profile_memory, synthetic_batch
-from .training import train
+from .training import make_accelerator, train
 
 
 MODES = (
@@ -56,26 +54,6 @@ def _config(args):
     if args.smoke_max_length < 2:
         raise ValueError("--smoke-max-length must allow at least two tokens")
     return config
-
-
-def _initialize_device(args):
-    world_size = int(os.environ.get("WORLD_SIZE", "1"))
-    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-    rank = int(os.environ.get("RANK", "0"))
-    if world_size > 1 and args.mode not in {"train", "infer", "pipeline"}:
-        raise ValueError(f"Run {args.mode} with one process")
-    if args.device == "cpu" or args.mode == "profile" and not torch.cuda.is_available():
-        device = torch.device("cpu")
-    else:
-        if not torch.cuda.is_available():
-            raise RuntimeError("No CUDA GPU is available. Use --device cpu only for small fixtures or inspection.")
-        device = torch.device("cuda", local_rank)
-        torch.cuda.set_device(device)
-        if not torch.cuda.is_bf16_supported(including_emulation=False):
-            raise RuntimeError(f"CUDA device {local_rank} does not support native BF16")
-    if world_size > 1:
-        dist.init_process_group(backend="nccl" if device.type == "cuda" else "gloo")
-    return device, rank, world_size
 
 
 def _print_json(value):
@@ -140,8 +118,9 @@ def _verify_loss(model, config, device):
     return 1
 
 
-def _run(args, config, device, rank, world_size):
+def _run(args, config, accelerator):
     mode = args.mode
+    device = accelerator.device
     if mode == "profile":
         return 0 if profile_memory(config, device) else 1
     random.seed(config["training"]["seed"])
@@ -155,7 +134,7 @@ def _run(args, config, device, rank, world_size):
     adapter_path = args.adapter_path or Path(config["output"]["adapter_dir"])
     if mode == "infer":
         model, tokenizer = load_adapter(config, adapter_path, device)
-        run_inference(model, tokenizer, config, device, rank, world_size, adapter_path, args.resume_inference)
+        run_inference(model, tokenizer, config, accelerator, adapter_path, args.resume_inference)
         return 0
 
     model_path = args.resume_training or args.adapter_path
@@ -163,24 +142,23 @@ def _run(args, config, device, rank, world_size):
         model, tokenizer = load_adapter(config, model_path, device)
     else:
         model, tokenizer = load_model(config, device)
-    if rank == 0:
+    if accelerator.is_main_process:
         _print_json(architecture_report(model))
     if mode == "inspect-model":
         return 0
     if mode == "verify-loss":
         return _verify_loss(model, config, device)
     if model_path is None:
-        if rank == 0:
+        if accelerator.is_main_process:
             ids, mask = _probe_input(tokenizer, device)
             _print_json(verify_initial_equivalence(model, ids, mask))
-        if world_size > 1:
-            dist.barrier()
+        accelerator.wait_for_everyone()
 
     dataset = load_dataset(config, tokenizer)
     if mode == "dry-run":
         verify_preprocessing(dataset, tokenizer)
         return 0
-    if rank == 0:
+    if accelerator.is_main_process:
         _print_json(dataset.stats)
     collator = make_collator(config, tokenizer)
     smoke_index = None
@@ -189,28 +167,28 @@ def _run(args, config, device, rank, world_size):
         if dataset.lengths[smoke_index] > args.smoke_max_length:
             raise ValueError("No complete sample fits --smoke-max-length. Use a short valid smoke dataset.")
     train(
-        model, tokenizer, dataset, collator, config, device, rank=rank, world_size=world_size,
+        model, tokenizer, dataset, collator, config, accelerator,
         resume_path=args.resume_training, smoke_index=smoke_index,
     )
+    accelerator.free_memory()
     if mode == "smoke":
         return 0
 
     saved = Path(config["output"]["adapter_dir"])
     if args.verify_reload:
-        before = _probe_logits(model, tokenizer, device) if rank == 0 else None
+        before = _probe_logits(model, tokenizer, device) if accelerator.is_main_process else None
         del model
         gc.collect()
         if device.type == "cuda":
             torch.cuda.empty_cache()
         model, tokenizer = load_adapter(config, saved, device)
-        if rank == 0:
+        if accelerator.is_main_process:
             after = _probe_logits(model, tokenizer, device)
             torch.testing.assert_close(after, before, rtol=2e-3, atol=2e-3)
             _print_json({"adapter_reload_max_abs_logit_difference": (after - before).abs().max().item()})
-        if world_size > 1:
-            dist.barrier()
+        accelerator.wait_for_everyone()
     if mode == "pipeline" and config["inference"]["enabled"]:
-        run_inference(model, tokenizer, config, device, rank, world_size, saved, args.resume_inference)
+        run_inference(model, tokenizer, config, accelerator, saved, args.resume_inference)
     return 0
 
 
@@ -224,12 +202,20 @@ def main(argv=None, *, default_mode="pipeline"):
     if args.mode == "inspect-config":
         _print_json(inspect_model_config(config))
         return 0
-    device, rank, world_size = _initialize_device(args)
+    cpu = args.device == "cpu"
+    if not cpu and not torch.cuda.is_available():
+        if args.mode != "profile":
+            raise RuntimeError("No CUDA GPU is available. Use --device cpu only for small fixtures or inspection.")
+        cpu = True
+    accelerator = make_accelerator(cpu=cpu)
     try:
-        return _run(args, config, device, rank, world_size)
+        if accelerator.num_processes > 1 and args.mode not in {"train", "infer", "pipeline"}:
+            raise ValueError(f"Run {args.mode} with one process")
+        if not cpu and (accelerator.device.type != "cuda" or not torch.cuda.is_bf16_supported(including_emulation=False)):
+            raise RuntimeError("Accelerate must select a CUDA device with native BF16 support")
+        return _run(args, config, accelerator)
     finally:
-        if dist.is_initialized():
-            dist.destroy_process_group()
+        accelerator.end_training()
 
 
 if __name__ == "__main__":

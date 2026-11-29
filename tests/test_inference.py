@@ -1,3 +1,4 @@
+import os
 from dataclasses import asdict
 from types import SimpleNamespace
 
@@ -5,10 +6,10 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import torch
-import torch.distributed as dist
-import torch.multiprocessing as mp
+from accelerate import PartialState
 
 from snpo.inference import parse_generation, prepare_prompt, run_inference
+from snpo.training import make_accelerator
 
 
 @pytest.mark.parametrize(
@@ -118,7 +119,7 @@ def test_uses_native_response_parser_with_prompt_when_available(tmp_path, monkey
         return {'reasoning_content': 'r', 'content': 'adapter-2'}
 
     tokenizer.parse_response = parse_response
-    run_inference(model, tokenizer, cfg, 'cpu')
+    run_inference(model, tokenizer, cfg, PartialState(cpu=True))
     assert pq.read_table(output)['answer_snpo'].to_pylist() == ['adapter-2'] * 3
 
 
@@ -126,9 +127,9 @@ def test_inference_parquet_resume_preserves_order_schema_and_adapter(tmp_path, m
     model, tokenizer, cfg, table, output = make_inference_case(tmp_path, monkeypatch)
     model.next_error = RuntimeError('simulate interruption')
     with pytest.raises(RuntimeError, match='interruption'):
-        run_inference(model, tokenizer, cfg, 'cpu')
+        run_inference(model, tokenizer, cfg, PartialState(cpu=True))
     assert not output.exists()
-    run_inference(model, tokenizer, cfg, 'cpu', resume=True)
+    run_inference(model, tokenizer, cfg, PartialState(cpu=True), resume=True)
     saved = pq.read_table(output)
     assert saved.select(table.column_names).equals(table, check_metadata=True)
     assert saved['reasoning_snpo'].to_pylist() == ['r'] * 3
@@ -136,19 +137,19 @@ def test_inference_parquet_resume_preserves_order_schema_and_adapter(tmp_path, m
     assert saved['generation_status_snpo'].to_pylist() == ['complete:eos'] * 3
     assert not any('<special:1>' in item for item in saved['raw_output_snpo'].to_pylist())
     call_count = len(model.calls)
-    run_inference(model, tokenizer, cfg, 'cpu', resume=True)
+    run_inference(model, tokenizer, cfg, PartialState(cpu=True), resume=True)
     assert len(model.calls) == call_count
     with torch.no_grad():
         model.adapter_delta.zero_()
     with pytest.raises(ValueError, match='differs in input, adapter'):
-        run_inference(model, tokenizer, cfg, 'cpu', resume=True)
+        run_inference(model, tokenizer, cfg, PartialState(cpu=True), resume=True)
 
 
 def test_inference_adjusts_individual_budgets_and_records_context_failures(tmp_path, monkeypatch):
     model, tokenizer, cfg, _, output = make_inference_case(tmp_path, monkeypatch)
     cfg['model']['max_seq_length'] = 43
     cfg['inference']['diagnostics'] = ['generation_status_snpo']
-    run_inference(model, tokenizer, cfg, 'cpu')
+    run_inference(model, tokenizer, cfg, PartialState(cpu=True))
     saved = pq.read_table(output)
     assert model.calls[0][1] == 16
     assert saved['answer_snpo'].to_pylist()[1:] == [None, None]
@@ -159,9 +160,9 @@ def test_inference_adjusts_individual_budgets_and_records_context_failures(tmp_p
 def test_inference_resumes_oom_rows_without_regenerating_successes(tmp_path, monkeypatch):
     model, tokenizer, cfg, _, output = make_inference_case(tmp_path, monkeypatch)
     model.next_error = torch.cuda.OutOfMemoryError('fake OOM')
-    run_inference(model, tokenizer, cfg, 'cpu')
+    run_inference(model, tokenizer, cfg, PartialState(cpu=True))
     assert pq.read_table(output)['generation_status_snpo'].to_pylist() == ['error_cuda_oom'] * 2 + ['complete:eos']
-    run_inference(model, tokenizer, cfg, 'cpu', resume=True)
+    run_inference(model, tokenizer, cfg, PartialState(cpu=True), resume=True)
     assert len(model.calls) == 3
     assert pq.read_table(output)['generation_status_snpo'].to_pylist() == ['complete:eos'] * 3
 
@@ -170,29 +171,29 @@ def test_inference_requires_attached_adapter(tmp_path, monkeypatch):
     model, tokenizer, cfg, _, _ = make_inference_case(tmp_path, monkeypatch)
     monkeypatch.setattr('snpo.model.adapter_parameters', lambda model: iter(()))
     with pytest.raises(ValueError, match='injected SimNPO adapter'):
-        run_inference(model, tokenizer, cfg, 'cpu')
+        run_inference(model, tokenizer, cfg, PartialState(cpu=True))
 
 
-def _distributed_worker(rank, initialization, cfg):
+def _distributed_worker(rank, cfg):
     import snpo.model
 
     snpo.model.adapter_parameters = lambda model: [('adapter_delta', model.adapter_delta)]
-    dist.init_process_group('gloo', init_method=initialization, rank=rank, world_size=2)
+    os.environ.update(RANK=str(rank), LOCAL_RANK=str(rank))
+    accelerator = make_accelerator(cpu=True)
     tokenizer = CharacterTokenizer()
     model = RecordingModel(tokenizer)
     try:
-        run_inference(model, tokenizer, cfg, 'cpu', rank=rank, world_size=2)
+        run_inference(model, tokenizer, cfg, accelerator)
         calls = list(model.calls)
-        run_inference(model, tokenizer, cfg, 'cpu', rank=rank, world_size=2, resume=True)
+        run_inference(model, tokenizer, cfg, accelerator, resume=True)
         assert calls and calls == model.calls
     finally:
-        dist.destroy_process_group()
+        accelerator.end_training()
 
 
-@pytest.mark.skipif(not dist.is_gloo_available(), reason='PyTorch Gloo backend unavailable')
-def test_distributed_ranks_resume_and_merge_in_order(tmp_path, monkeypatch):
+def test_distributed_ranks_resume_and_merge_in_order(tmp_path, monkeypatch, launch_cpu_ddp):
     _, _, cfg, table, output = make_inference_case(tmp_path, monkeypatch)
-    mp.spawn(_distributed_worker, args=(f'file://{tmp_path / "rendezvous"}', cfg), nprocs=2)
+    launch_cpu_ddp(_distributed_worker, cfg)
     saved = pq.read_table(output)
     assert saved.select(table.column_names).equals(table, check_metadata=True)
     assert saved['answer_snpo'].to_pylist() == ['adapter-2'] * 3

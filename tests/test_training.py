@@ -1,8 +1,8 @@
 import json
+import os
 from pathlib import Path
 
 import torch
-import torch.distributed as dist
 from torch import nn
 
 from snpo import profiling, training
@@ -54,10 +54,10 @@ def _batch(i):
     }
 
 
-def _exercise_accumulation(rank, world_size, init_method):
+def _exercise_accumulation(rank):
     torch.set_num_threads(1)
-    if world_size > 1:
-        dist.init_process_group("gloo", rank=rank, world_size=world_size, init_method=init_method)
+    os.environ.update(RANK=str(rank), LOCAL_RANK=str(rank), ACCELERATE_GRADIENT_ACCUMULATION_STEPS="99")
+    accelerator = training.make_accelerator(cpu=True)
     try:
         training.adapter_parameters = _adapters
         training.training_hidden = _hidden
@@ -65,10 +65,19 @@ def _exercise_accumulation(rank, world_size, init_method):
         torch.manual_seed(5)
         model = MiniObjectiveModel()
         config = load_config(DEFAULT_CONFIG, ["simnpo.chunk_size=2", "simnpo.delta=2.1"])
-        device = torch.device("cpu")
         objective = training.TrainingObjective(model, config)
-        if world_size > 1:
-            objective = training.wrap_distributed(objective, model, device)
+        optimizer = training.make_optimizer(model, config)
+        scheduler = training.make_scheduler(optimizer, config["training"], total_steps=2)
+        with torch.no_grad():
+            # DDP should synchronize adapters and leave frozen parameters alone.
+            frozen = model.embedding.weight.clone()
+            model.attention.add_(rank)
+            model.embedding.weight.add_(rank)
+        objective, optimizer, scheduler = accelerator.prepare(objective, optimizer, scheduler)
+        torch.testing.assert_close(model.attention, torch.tensor(0.23))
+        torch.testing.assert_close(model.embedding.weight, frozen + rank, rtol=0, atol=0)
+        with torch.no_grad():
+            model.embedding.weight.copy_(frozen)
         for indices in ([0, 1, 2, 3, 4], [0]):
             model.zero_grad(set_to_none=True)
             expected_losses = []
@@ -81,19 +90,18 @@ def _exercise_accumulation(rank, world_size, init_method):
                 expected_losses.append(results.loss)
             expected = torch.stack(expected_losses).mean()
             expected_grads = torch.autograd.grad(expected, (model.attention, model.expert))
-            sums = training.accumulate_window(objective, _batch, indices, rank, world_size, device)
+            sums = training.accumulate_window(accelerator, objective, _batch, indices)
             torch.testing.assert_close(sums[0].float() / len(indices), expected.detach())
             for param, grad in zip((model.attention, model.expert), expected_grads, strict=True):
                 torch.testing.assert_close(param.grad, grad, atol=2e-7, rtol=2e-6)
+            optimizer.step()
+            scheduler.step()
     finally:
-        if world_size > 1:
-            dist.destroy_process_group()
+        accelerator.end_training()
 
 
-def test_accumulation_weights_original_samples_on_two_ranks(tmp_path):
-    torch.multiprocessing.spawn(
-        _exercise_accumulation, args=(2, (tmp_path / "gloo").as_uri()), nprocs=2, join=True,
-    )
+def test_accumulation_weights_original_samples_on_two_ranks(launch_cpu_ddp):
+    launch_cpu_ddp(_exercise_accumulation)
 
 
 def test_profiler_records_missing_cuda_and_does_not_shorten_lengths(tmp_path):

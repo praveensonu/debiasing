@@ -12,9 +12,9 @@ import warnings
 from contextlib import nullcontext
 
 import torch
-import torch.distributed as dist
+from accelerate import Accelerator, DistributedDataParallelKwargs, DistributedType
+from accelerate.utils import GradientAccumulationPlugin, gather_object
 from torch import nn
-from torch.nn.parallel import DistributedDataParallel
 
 from .loss import optimized_simnpo
 from .model import adapter_parameters, routing_stats, save_adapter, training_hidden
@@ -23,22 +23,38 @@ from .model import adapter_parameters, routing_stats, save_adapter, training_hid
 TARGET_ROUTED_TOKENS = 8
 
 
+def make_accelerator(*, cpu=False):
+    accelerator = Accelerator(
+        cpu=cpu, device_placement=False, mixed_precision="no",
+        # Each window scales by its actual sample count before backward.
+        gradient_accumulation_plugin=GradientAccumulationPlugin(num_steps=1),
+        step_scheduler_with_optimizer=False,
+        kwargs_handlers=[DistributedDataParallelKwargs(find_unused_parameters=True)],
+    )
+    if accelerator.distributed_type not in {DistributedType.NO, DistributedType.MULTI_GPU, DistributedType.MULTI_CPU}:
+        accelerator.end_training()
+        raise ValueError("Launch with Accelerate DDP for multi-device training")
+    return accelerator
+
+
 class TrainingObjective(nn.Module):
     """Return the SimNPO scalar and detached measurements to the DDP reducer."""
 
     def __init__(self, model, config):
         super().__init__()
-        self.model = model
+        # Each rank loaded its own frozen replica. Register only the shared
+        # adapter tensors so DDP broadcasts and reduces only those parameters.
+        object.__setattr__(self, "model", model)
+        self.adapters = nn.ParameterList(param for _, param in adapter_parameters(model))
         self.checkpointing = config["model"]["gradient_checkpointing"]
         loss = config["simnpo"]
         self.beta = loss["beta"]
         self.delta = loss["delta"]
         self.chunk_size = loss["chunk_size"]
-        self.anchor_name = next(iter(adapter_parameters(model)))[0]
 
     def anchor(self):
         # An expert-only model can have no live graph if no token selects it.
-        return self.model.get_parameter(self.anchor_name).view(-1)[0] * 0.0
+        return self.adapters[0].view(-1)[0] * 0.0
 
     def forward(self, batch):
         if batch is None:
@@ -108,34 +124,21 @@ def move_batch(batch, device):
     }
 
 
-def accumulate_window(objective, get_batch, indices, rank, world_size, device):
+def accumulate_window(accelerator, objective, get_batch, indices):
     """Backpropagate one equally weighted objective over all real samples."""
-    local_indices = indices[rank::world_size]
-    metrics = torch.zeros(14, device=device, dtype=torch.float64)
-    local_count = len(local_indices)
+    world_size = accelerator.num_processes
+    local_indices = indices[accelerator.process_index::world_size]
+    metrics = torch.zeros(14, device=accelerator.device, dtype=torch.float64)
+    # Scale by the actual global count so the last window has no repeated samples.
     for slot, index in enumerate(local_indices or [None]):
         # Every rank runs exactly one synchronized backward, even at a short tail.
-        suppress_sync = world_size > 1 and slot < local_count - 1
-        sync_context = objective.no_sync() if suppress_sync else nullcontext()
+        sync_context = accelerator.no_sync(objective) if slot + 1 < len(local_indices) else nullcontext()
         with sync_context:
             loss, sample_metrics = objective(None if index is None else get_batch(index))
-            (loss * (world_size / len(indices))).backward()
+            accelerator.backward(loss * (world_size / len(indices)))
         if sample_metrics is not None:
             metrics += sample_metrics
-    if world_size > 1:
-        dist.all_reduce(metrics, op=dist.ReduceOp.SUM)
-    return metrics
-
-
-def wrap_distributed(objective, model, device):
-    # All frozen weights come from the same pretrained checkpoint. Synchronize
-    # only the trainable tensors, avoiding a full BF16 model broadcast.
-    for _, param in adapter_parameters(model):
-        dist.broadcast(param.detach(), src=0)
-    return DistributedDataParallel(
-        objective, device_ids=[device.index] if device.type == "cuda" else None,
-        broadcast_buffers=False, find_unused_parameters=True, init_sync=False,
-    )
+    return accelerator.reduce(metrics, reduction="sum")
 
 
 def gradient_norm(parameters):
@@ -168,13 +171,9 @@ def _training_identity(config, world_size):
     }
 
 
-def _save_checkpoint(model, tokenizer, config, optimizer, scheduler, state, device, rank, world_size):
-    rng_states = [_rng_state(device)]
-    if world_size > 1:
-        local, = rng_states
-        rng_states = [None] * world_size
-        dist.all_gather_object(rng_states, local)
-    if rank == 0:
+def _save_checkpoint(accelerator, model, tokenizer, config, optimizer, scheduler, state):
+    rng_states = gather_object([_rng_state(accelerator.device)])
+    if accelerator.is_main_process:
         directory = Path(config["output"]["adapter_dir"]) / "checkpoints"
         directory.mkdir(parents=True, exist_ok=True)
         destination = directory / f"step-{state['step']:08d}"
@@ -186,14 +185,13 @@ def _save_checkpoint(model, tokenizer, config, optimizer, scheduler, state, devi
                 "rng_states": rng_states,
             }, checkpoint / "training_state.pt")
             os.rename(checkpoint, destination)
-    if world_size > 1:
-        dist.barrier()
+    accelerator.wait_for_everyone()
 
 
-def _get_state(config, optimizer, scheduler, resume_path, device, rank, world_size):
+def _get_state(accelerator, config, optimizer, scheduler, resume_path):
     identity = None
     if resume_path or config["training"]["checkpoint_steps"]:
-        identity = _training_identity(config, world_size)
+        identity = _training_identity(config, accelerator.num_processes)
     state = {"step": 0, "next_epoch": 0, "next_offset": 0, "identity": identity}
     if resume_path:
         checkpoint = torch.load(Path(resume_path) / "training_state.pt", map_location="cpu", weights_only=True)
@@ -201,7 +199,7 @@ def _get_state(config, optimizer, scheduler, resume_path, device, rank, world_si
             raise ValueError("Training resume requires the same dataset, training configuration and world size")
         optimizer.load_state_dict(checkpoint["optimizer"])
         scheduler.load_state_dict(checkpoint["scheduler"])
-        _restore_rng(checkpoint["rng_states"][rank], device)
+        _restore_rng(checkpoint["rng_states"][accelerator.process_index], accelerator.device)
         for key in ("step", "next_epoch", "next_offset"):
             state[key] = checkpoint[key]
     return state
@@ -240,27 +238,26 @@ def training_metrics(values, *, step, epoch, learning_rate, grad_norm, attention
     }
 
 
-def train(model, tokenizer, dataset, collator, config, device, *, rank=0, world_size=1,
-          resume_path=None, smoke_index=None):
+def train(model, tokenizer, dataset, collator, config, accelerator, *, resume_path=None, smoke_index=None):
     training = config["training"]
     seed = training["seed"]
-    random.seed(seed + rank)
-    torch.manual_seed(seed + rank)
+    device, world_size = accelerator.device, accelerator.num_processes
+    random.seed(seed + accelerator.process_index)
+    torch.manual_seed(seed + accelerator.process_index)
     model.train()
     objective = TrainingObjective(model, config)
-    if world_size > 1:
-        objective = wrap_distributed(objective, model, device)
     optimizer = make_optimizer(model, config)
     accumulation = training["gradient_accumulation_steps"] * world_size
     epochs = training["num_train_epochs"]
     total_steps = math.ceil(len(dataset) / accumulation) * epochs
     scheduler = make_scheduler(optimizer, training, total_steps) if smoke_index is None else None
-    state = _get_state(config, optimizer, scheduler, resume_path, device, rank, world_size)
+    objective, optimizer, scheduler = accelerator.prepare(objective, optimizer, scheduler)
+    state = _get_state(accelerator, config, optimizer, scheduler, resume_path)
     attention = [param for _, param in adapter_parameters(model, "attention")]
     expert = [param for _, param in adapter_parameters(model, "expert")]
     all_adapters = attention + expert
     logs = Path(config["output"]["logging_dir"]) / "training.jsonl"
-    if rank == 0 and smoke_index is None:
+    if accelerator.is_main_process and smoke_index is None:
         logs.parent.mkdir(parents=True, exist_ok=True)
 
     expert_gradient_steps = 0
@@ -282,7 +279,7 @@ def train(model, tokenizer, dataset, collator, config, device, *, rank=0, world_
             start = time.perf_counter()
             optimizer.zero_grad(set_to_none=True)
             window = order[offset:offset + accumulation]
-            metrics = accumulate_window(objective, get_batch, window, rank, world_size, device)
+            metrics = accumulate_window(accelerator, objective, get_batch, window)
             values = metrics.tolist()
             # Zero anchors keep collectives aligned. Preserve AdamW's skip
             # semantics if the targeted expert had no live tokens globally.
@@ -307,7 +304,7 @@ def train(model, tokenizer, dataset, collator, config, device, *, rank=0, world_
             peak = torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None
             if world_size > 1:
                 timing = torch.tensor([elapsed, peak or 0], dtype=torch.float64, device=device)
-                dist.all_reduce(timing, op=dist.ReduceOp.MAX)
+                timing = accelerator.gather(timing[None, :]).amax(dim=0)
                 elapsed, max_peak = timing.tolist()
                 peak = int(max_peak) if peak is not None else None
             state["step"] += 1
@@ -316,7 +313,7 @@ def train(model, tokenizer, dataset, collator, config, device, *, rank=0, world_
                 learning_rate=lr, grad_norm=grad_norm, attention_norm=attention_norm, expert_norm=expert_norm,
                 expert_gradient_steps=expert_gradient_steps, elapsed=elapsed, peak_memory=peak,
             )
-            if rank == 0 and (state["step"] % training["logging_steps"] == 0 or smoke_index is not None):
+            if accelerator.is_main_process and (state["step"] % training["logging_steps"] == 0 or smoke_index is not None):
                 line = json.dumps(metrics, allow_nan=False)
                 print(line, flush=True)
                 if smoke_index is None:
@@ -330,12 +327,10 @@ def train(model, tokenizer, dataset, collator, config, device, *, rank=0, world_
                 (epoch + 1, 0) if next_offset >= len(order) else (epoch, next_offset)
             )
             if training["checkpoint_steps"] and state["step"] % training["checkpoint_steps"] == 0:
-                _save_checkpoint(model, tokenizer, config, optimizer, scheduler, state, device, rank, world_size)
+                _save_checkpoint(accelerator, model, tokenizer, config, optimizer, scheduler, state)
 
-    if rank == 0:
+    if accelerator.is_main_process:
         if expert and (not routed_tokens or not expert_gradient_steps):
             warnings.warn("The targeted expert had no routed tokens or no nonzero adapter gradients in this run")
         save_adapter(model, tokenizer, config, Path(config["output"]["adapter_dir"]))
-    if world_size > 1:
-        dist.barrier()
-    return None
+    accelerator.wait_for_everyone()

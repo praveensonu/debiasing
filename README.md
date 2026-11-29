@@ -67,7 +67,7 @@ The JSON report defaults to `outputs/snpo_v1/logs/memory_profile.json`. It inclu
 
 ## Training and inference
 
-A plain launch uses one GPU and does not initialize a process group.
+A single Accelerator manages device selection, DDP, optimizer and scheduler preparation, and synchronization. The plain launch uses one GPU without a process group. The model loads directly in BF16 and keeps the adapters and optimizer state in FP32, so the Accelerator uses no autocast.
 
 ```bash
 python scripts/train_snpo.py --model-name-or-path "$MODEL" --forget-path "$FORGET"
@@ -75,7 +75,7 @@ python scripts/infer_snpo.py --adapter-path outputs/snpo_v1 --dataset-path "$FOR
 python scripts/run_snpo.py --model-name-or-path "$MODEL" --forget-path "$FORGET"
 ```
 
-For five GPUs, use one full BF16 replica per GPU via PyTorch DDP. This requires the full model and working activations to fit on each card. A sharded training backend is unavailable.
+For five GPUs, use Accelerate DDP with one full BF16 replica per GPU. DDP synchronizes only the trainable adapters. Each GPU must fit the full model and its working activations.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1,2,3,4 accelerate launch --multi_gpu --num_processes 5 scripts/run_snpo.py \
@@ -84,12 +84,12 @@ CUDA_VISIBLE_DEVICES=0,1,2,3,4 accelerate launch --multi_gpu --num_processes 5 s
 
 Set `CUDA_VISIBLE_DEVICES` to the allocated device IDs and match `--num_processes` to the replica count. Local ranks map to devices in that order. Watch the free memory on each GPU when selecting replicas. Override `output.adapter_dir`, `output.logging_dir`, `output.results_path`, and `output.profile_path` to select deployment paths. Use `--set model.revision=<commit>` when loading from the Hub to pin the checkpoint.
 
-Use `training.gradient_accumulation_steps` to change the number of samples per optimizer step on each rank. The last step weights only real samples, including when ranks have unequal numbers of inputs. Metrics go to `outputs/snpo_v1/logs/training.jsonl`. Add `--verify-reload` to compare logits after loading the saved adapter into a fresh base. To enable checkpointed training, set `training.checkpoint_steps` to a positive interval, then resume with `--resume-training outputs/snpo_v1/checkpoints/step-00000001` and the same training configuration, input file, and GPU count. When replaying from an older checkpoint, use a fresh output directory to preserve later checkpoints.
+Set accumulation through `training.gradient_accumulation_steps`. SimNPO normalizes each step over its real samples, including when ranks have unequal numbers of inputs in the last step. Metrics go to `outputs/snpo_v1/logs/training.jsonl`. Add `--verify-reload` to compare logits after loading the saved adapter into a fresh base. To enable checkpointed training, set `training.checkpoint_steps` to a positive interval, then resume with `--resume-training outputs/snpo_v1/checkpoints/step-00000001` and the same training configuration, input file, and GPU count. When replaying from an older checkpoint, use a fresh output directory to preserve later checkpoints.
 
 Inference uses the prompt columns, native thinking template, and trained adapter. It generates within each row's remaining context budget and appends `reasoning_snpo` and `answer_snpo`, plus optional diagnostics. The default output is `results/snpo_v1.parquet`. Resume with `--resume-inference` using the same input, adapter, generation options, and rank count. Per-rank checkpoints live beside the result file under `<results-path>.checkpoints`.
 
 ## Validation status
 
-CPU tests cover the optimized loss and targeted adapter gradients, label masking, expert isolation, serialization, reasoning extraction, distributed sample weighting with Gloo, and the miniature CLI pipeline. Config-only inspection passed with the supplied Qwen3.6 `config.json`. With a synthetic tokenizer, the supplied chat template preserved `reasoning_content` and produced the expected supervised spans, structural delimiters, and thinking-mode prefills. The supplied generation config loaded EOS token IDs `248046` and `248044` and pad token ID `248044`. The shipped tokenizer's token offsets and the weight shards remain to be checked with a deployment copy. [Official chat template](https://huggingface.co/Qwen/Qwen3.6-35B-A3B/blob/main/chat_template.jinja) · [Official generation configuration](https://huggingface.co/Qwen/Qwen3.6-35B-A3B/blob/main/generation_config.json)
+CPU tests cover the optimized loss and targeted adapter gradients, label masking, expert isolation, serialization, reasoning extraction, two-rank Accelerate DDP sample weighting with Gloo, and the miniature CLI pipeline. Config-only inspection passed with the supplied Qwen3.6 `config.json`. With a synthetic tokenizer, the supplied chat template preserved `reasoning_content` and produced the expected supervised spans, structural delimiters, and thinking-mode prefills. The supplied generation config loaded EOS token IDs `248046` and `248044` and pad token ID `248044`. The shipped tokenizer's token offsets and the weight shards remain to be checked with a deployment copy. [Official chat template](https://huggingface.co/Qwen/Qwen3.6-35B-A3B/blob/main/chat_template.jinja) · [Official generation configuration](https://huggingface.co/Qwen/Qwen3.6-35B-A3B/blob/main/generation_config.json)
 
 Single-GPU BF16 execution, NCCL execution, full-checkpoint training and generation, and the memory and throughput figures for the five profile lengths remain pending GPU-server validation. The 80–96 GB target is a profiling goal.
