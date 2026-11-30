@@ -59,6 +59,15 @@ CUDA_VISIBLE_DEVICES=0 python scripts/infer_snpo.py \
 
 Results default to `results/snpo_v1.parquet` and include `reasoning_snpo` and `answer_snpo`. To use multiple GPUs, launch `scripts/infer_snpo.py` with the same Accelerate DDP prefix used for training. Resume with `--resume-inference` using the same input, adapter, generation settings, and rank count. Inference checkpoints live beside the output file under `<results-path>.checkpoints`.
 
+To leave single-GPU inference running after disconnecting from SSH, run the launcher from the repository root with the project environment active.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 bash scripts/run_inference.sh "$FORGET"
+tail -f outputs/snpo_v1/logs/inference.log
+```
+
+The launcher returns immediately and prints the PID. It uses the configured adapter directory and accepts the same inference options, including `--adapter-path`, `--set inference.batch_size=4`, and `--resume-inference`. Set `INFERENCE_LOG` to choose a different log file.
+
 ## Optional checks
 
 ```bash
